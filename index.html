@@ -1,0 +1,495 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>梁钢筋翻样下料单 · Vue 双击版</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div id="app">
+  <header class="app-header">
+    <div class="header-inner">
+      <div>
+        <div class="eyebrow">Rebar Shop Cutting Sheet</div>
+        <h1>{{ raw.project.name }}</h1>
+        <p class="header-sub">Vue 本地翻样页：按形状扣弯曲调整值、加弯钩；laE 随抗震等级/直径/混凝土查表；同规格从 9m、12m 定尺套裁；超定尺长筋自动错开设接头，并避开梁端加密区。示例梁数据已内置。</p>
+      </div>
+      <div class="header-actions">
+        <button class="btn ghost-dark" type="button" @click="printPage">打印 / PDF</button>
+        <button class="btn rust" type="button" @click="exportCutting">导出下料单 CSV</button>
+        <button class="btn ghost-dark" type="button" @click="exportNesting">导出套裁 CSV</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="shell">
+    <section class="kpi-grid">
+      <div class="kpi blue">
+        <div class="label">钢筋标记</div>
+        <div class="value">{{ summary.barKinds }}<span class="unit">种</span></div>
+        <div class="hint">{{ summary.physicalBars }} 根成品钢筋</div>
+      </div>
+      <div class="kpi">
+        <div class="label">下料段总数</div>
+        <div class="value">{{ summary.segmentCount }}<span class="unit">段</span></div>
+        <div class="hint">长筋拆分后参与套裁</div>
+      </div>
+      <div class="kpi accent">
+        <div class="label">接头</div>
+        <div class="value">{{ summary.jointCount }}<span class="unit">个</span></div>
+        <div class="hint">{{ summary.jointGroups }} 个错开批次</div>
+      </div>
+      <div class="kpi green">
+        <div class="label">原材用量</div>
+        <div class="value">{{ (summary.totalStockLength / 1000).toFixed(0) }}<span class="unit">m</span></div>
+        <div class="hint">{{ summary.stock9Count }} 根 9m + {{ summary.stock12Count }} 根 12m（共 {{ summary.stockCount }} 根）</div>
+      </div>
+      <div class="kpi" :class="summary.remnantRate > 0.1 ? 'red' : 'green'">
+        <div class="label">综合余料率</div>
+        <div class="value">{{ (summary.remnantRate * 100).toFixed(1) }}<span class="unit">%</span></div>
+        <div class="hint">余料 {{ (summary.totalRemnant / 1000).toFixed(1) }}m · 利用率 {{ (summary.utilization * 100).toFixed(1) }}%</div>
+      </div>
+      <div class="kpi" :class="summary.failCount ? 'red' : 'green'">
+        <div class="label">约束校验</div>
+        <div class="value" style="font-size:20px;line-height:1.4">{{ summary.failCount ? summary.failCount + ' 项不合格' : '全部通过' }}</div>
+        <div class="hint">接头比例 / 加密区 / 定尺</div>
+      </div>
+    </section>
+
+    <div class="layout-grid">
+      <aside class="side-panel">
+        <section class="card">
+          <div class="card-header"><h2 class="card-title"><span class="num">参</span>计算参数</h2></div>
+          <div class="card-body">
+            <div class="field">
+              <label>工程名称</label>
+              <input class="input" v-model="raw.project.name" type="text">
+            </div>
+            <div class="field-row">
+              <div class="field">
+                <label>接头方式</label>
+                <select class="input" v-model="raw.project.connection">
+                  <option value="mechanical">直螺纹机械连接</option>
+                  <option value="lap">绑扎搭接</option>
+                </select>
+              </div>
+              <div class="field">
+                <label>同区段接头上限</label>
+                <select class="input" v-model.number="raw.project.maxJointRatio">
+                  <option :value="0.5">50%</option>
+                  <option :value="0.25">25%</option>
+                </select>
+              </div>
+            </div>
+            <div class="field-row">
+              <div class="field">
+                <label>连接区段系数</label>
+                <input class="input" type="number" min="20" step="1" v-model.number="raw.project.mechanicalZoneD">
+                <div class="small-text muted">机械连接按 n×d</div>
+              </div>
+              <div class="field">
+                <label>保护层</label>
+                <input class="input" type="number" min="10" step="5" v-model.number="raw.project.cover">
+                <div class="small-text muted">箍筋外皮 mm</div>
+              </div>
+            </div>
+            <p class="small-text muted" style="margin:2px 0 0">修改参数后全单实时重算；各梁自身的抗震等级与混凝土强度优先于工程默认值。</p>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-header"><h2 class="card-title"><span class="num">梁</span>梁参数 / 查表条件</h2></div>
+          <div class="card-body tight">
+            <div class="table-wrap">
+              <table class="beam-param-table">
+                <thead><tr><th>梁号</th><th>h/mm</th><th>抗震</th><th>砼</th></tr></thead>
+                <tbody>
+                  <tr v-for="b in raw.beams" :key="b.id">
+                    <td class="beam-code">{{ b.code }}</td>
+                    <td><input class="input" type="number" min="300" step="50" style="width:66px" v-model.number="b.height"></td>
+                    <td>
+                      <select class="input" v-model.number="b.seismic">
+                        <option v-for="s in RebarData.SEISMIC_OPTIONS" :key="s.value" :value="s.value">{{ s.label.replace('抗震', '') }}</option>
+                      </select>
+                    </td>
+                    <td>
+                      <select class="input" v-model="b.concrete">
+                        <option v-for="c in RebarData.CONCRETE_OPTIONS" :key="c" :value="c">{{ c }}</option>
+                      </select>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-header">
+            <h2 class="card-title"><span class="num">表</span>快捷 laE 查表</h2>
+            <button class="btn small" type="button" @click="activeTab = 'rules'">完整规则</button>
+          </div>
+          <div class="card-body">
+            <div class="field-row">
+              <div class="field">
+                <label>抗震等级</label>
+                <select class="input" v-model.number="tableSeismic">
+                  <option v-for="s in RebarData.SEISMIC_OPTIONS" :key="s.value" :value="s.value">{{ s.label }}</option>
+                </select>
+              </div>
+              <div class="field">
+                <label>混凝土强度</label>
+                <select class="input" v-model="tableConcrete">
+                  <option v-for="c in RebarData.CONCRETE_OPTIONS" :key="c" :value="c">{{ c }}</option>
+                </select>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table class="rule-table">
+                <thead><tr><th>直径</th><th>laE / mm</th></tr></thead>
+                <tbody>
+                  <tr v-for="d in [12,14,16,18,20,22,25,28,32]" :key="d">
+                    <td>Φ{{ d }}</td>
+                    <td class="mono">{{ plan.anchorTable[tableConcrete][tableSeismic][d] }}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <p class="small-text muted" style="margin:8px 0 0">HRB400E 示例表；d&gt;25 时锚固修正 ×1.1。正式使用以设计说明/图集为准。</p>
+          </div>
+        </section>
+      </aside>
+
+      <section class="content-column" style="min-width:0">
+        <div class="card tabs-card">
+          <nav class="tabs">
+            <button class="tab" :class="{ active: activeTab === 'cut' }" type="button" @click="activeTab = 'cut'">下料单</button>
+            <button class="tab" :class="{ active: activeTab === 'nest' }" type="button" @click="activeTab = 'nest'">套裁方案 <span class="badge">{{ summary.stockCount }}根</span></button>
+            <button class="tab" :class="{ active: activeTab === 'splice' }" type="button" @click="activeTab = 'splice'">接头合规 <span class="badge">{{ connection.clusters.length }}</span></button>
+            <button class="tab" :class="{ active: activeTab === 'rules' }" type="button" @click="activeTab = 'rules'">计算查表</button>
+            <button class="tab" :class="{ active: activeTab === 'data' }" type="button" @click="selectDataTab">示例数据</button>
+          </nav>
+
+          <!-- 下料单 -->
+          <div v-show="activeTab === 'cut'">
+            <div class="toolbar">
+              <div class="search-box">
+                <input class="input" v-model="search" type="search" placeholder="搜索梁号 / 钢筋编号 / 名称">
+              </div>
+              <select class="input filter-select" v-model="beamFilter">
+                <option value="all">全部梁</option>
+                <option v-for="b in plan.beams" :key="b.id" :value="b.id">{{ b.code }}</option>
+              </select>
+              <select class="input filter-select" v-model.number="dFilter">
+                <option :value="0">全部直径</option>
+                <option v-for="d in diameterOptions" :key="d" :value="d">Φ{{ d }}</option>
+              </select>
+              <label class="small-text" style="display:flex;gap:6px;align-items:center;white-space:nowrap">
+                <input type="checkbox" v-model="longOnly"> 只看超定尺长筋
+              </label>
+              <div class="spacer"></div>
+              <button class="btn small primary" type="button" @click="exportCutting">导出 CSV</button>
+            </div>
+
+            <div class="table-wrap">
+              <table class="data">
+                <thead>
+                  <tr>
+                    <th style="width:28px"></th>
+                    <th>梁 / 部位</th>
+                    <th>钢筋</th>
+                    <th>形状</th>
+                    <th>规格</th>
+                    <th>根数</th>
+                    <th>锚固 laE</th>
+                    <th>扣弯曲</th>
+                    <th>加弯钩</th>
+                    <th>下料长度</th>
+                    <th>接头</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <template v-for="c in filteredCalcs" :key="c.id">
+                    <tr class="bar-row" :class="{ expanded: expandedId === c.id }" @click="toggleRow(c.id)">
+                      <td><span class="expand-arrow">▶</span></td>
+                      <td><b>{{ c.beamCode }}</b><div class="muted small-text">{{ c.beamName }} · {{ roleLabel(c.role) }}</div></td>
+                      <td><span class="pill blue">{{ c.mark }}</span> {{ c.name }}</td>
+                      <td>{{ c.label }}</td>
+                      <td class="mono">Φ{{ c.d }}</td>
+                      <td>{{ c.count }}</td>
+                      <td class="mono">{{ c.anchor ? c.anchor.laE + ' mm' : '—' }}</td>
+                      <td class="mono">-{{ c.bendDeduction }}</td>
+                      <td class="mono">+{{ c.hookAddition }}</td>
+                      <td><b class="mono">{{ c.length }}</b><div class="muted small-text">{{ fmtM(c.length, 3) }} m</div></td>
+                      <td>
+                        <span v-if="c.needsSplice" class="pill rust">须接头 ×{{ splicePlan(c.id).groups.length }}批</span>
+                        <span v-else class="pill green">整料</span>
+                      </td>
+                    </tr>
+                    <tr v-if="expandedId === c.id" class="expanded-row">
+                      <td colspan="11">
+                        <div class="detail-grid">
+                          <div>
+                            <h4 style="margin:0 0 8px">计算式（单位 mm）</h4>
+                            <ul class="formula-list">
+                              <li v-for="(f, i) in c.formula" :key="i" class="mono small-text">{{ f }}</li>
+                            </ul>
+                            <div v-if="c.needsSplice" style="margin-top:12px">
+                              <h4 style="margin:0 0 6px">错开接头与分段长度</h4>
+                              <table class="rule-table">
+                                <thead><tr><th>批次</th><th>接头 x(m)</th><th>同批根数</th><th>段长 mm</th><th>位置校验</th></tr></thead>
+                                <tbody>
+                                  <tr v-for="g in splicePlan(c.id).groups" :key="g.groupId">
+                                    <td class="mono">{{ g.groupId }}</td>
+                                    <td class="mono">{{ fmtM(g.x, 2) }}</td>
+                                    <td>{{ g.count }}</td>
+                                    <td class="mono">{{ g.segmentLengths.join(' / ') }}</td>
+                                    <td><span class="pill" :class="g.inAllowed ? 'green' : 'red'">{{ g.inAllowed ? '跨中非加密区' : '越界' }}</span></td>
+                                  </tr>
+                                </tbody>
+                              </table>
+                            </div>
+                          </div>
+                          <rebar-shape :calc="c"></rebar-shape>
+                        </div>
+                      </td>
+                    </tr>
+                  </template>
+                  <tr v-if="!filteredCalcs.length">
+                    <td colspan="11" style="text-align:center;padding:30px" class="muted">没有符合筛选条件的钢筋。</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- 套裁方案 -->
+          <div v-show="activeTab === 'nest'">
+            <div class="toolbar">
+              <div><b>同直径 pooled 套裁</b><span class="muted small-text">：按 Φ 分组，在 9m / 12m 定尺上最佳适应递减装箱，再做移动/交换局部优化，按实际占用长度选择尺型。</span></div>
+              <div class="spacer"></div>
+              <button class="btn small primary" type="button" @click="exportNesting">导出套裁 CSV</button>
+            </div>
+
+            <div v-for="r in plan.nesting.byDiameter" :key="r.d" class="nest-diameter">
+              <div class="nest-diameter-head">
+                <h3 class="nest-diameter-title">Φ{{ r.d }} 钢筋</h3>
+                <div class="nest-stats">
+                  <span class="stat-chip">下料段 {{ r.itemCount }}</span>
+                  <span class="stat-chip">需求 {{ fmtM(r.demandLength, 1) }}m</span>
+                  <span class="stat-chip">9m × {{ r.stock9Count }}</span>
+                  <span class="stat-chip">12m × {{ r.stock12Count }}</span>
+                  <span class="stat-chip">原材 {{ fmtM(r.totalStockLength, 0) }}m</span>
+                  <span class="stat-chip" :style="{ color: r.remnantRate > 0.08 ? '#b54708' : '#15803d' }">余料 {{ fmtM(r.totalRemnant, 1) }}m / {{ (r.remnantRate * 100).toFixed(1) }}%</span>
+                  <span class="stat-chip">利用率 {{ (r.utilization * 100).toFixed(1) }}%</span>
+                </div>
+              </div>
+
+              <div class="bin-row" v-for="b in r.bins" :key="b.binId">
+                <div class="bin-meta">
+                  <span class="bin-id">{{ b.binId }}</span>
+                  <span class="pill gray">{{ b.stockType }}</span>
+                  <span>装入 <b class="mono">{{ b.load }}</b> / {{ b.stockLength }} mm</span>
+                  <span class="pill" :class="b.remnant === 0 ? 'green' : 'amber'">余料 {{ b.remnant }} mm</span>
+                  <span class="muted">利用率 {{ (b.utilization * 100).toFixed(1) }}%</span>
+                </div>
+                <div class="bin-bar">
+                  <div
+                    v-for="(it, i) in b.items"
+                    :key="i"
+                    class="seg"
+                    :style="{ width: segWidth(it.length, b.stockLength) + '%', background: segColor(it) }"
+                    :title="`${it.beamCode || it.beamId} ${it.barMark || ''} ${it.barName || ''} · ${it.length}mm`"
+                  >{{ it.length >= 900 ? it.length : '' }}</div>
+                  <div class="seg remnant" :style="{ width: (b.remnant / b.stockLength * 100) + '%' }">
+                    <span v-if="b.remnant >= 520">余 {{ b.remnant }}</span>
+                  </div>
+                </div>
+                <div class="bin-items">
+                  <span class="item-chip" v-for="(it, i) in b.items" :key="'c' + i">
+                    {{ it.beamCode || it.beamId }} {{ it.barMark || '' }} <b>Φ{{ r.d }}×{{ it.length }}</b><template v-if="it.segmentIndex > 1"> 段{{ it.segmentIndex }}</template>
+                  </span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 接头合规 -->
+          <div v-show="activeTab === 'splice'">
+            <div class="status-banner" :class="summary.failCount ? 'fail' : 'pass'">
+              <span class="icon">{{ summary.failCount ? '⚠' : '✓' }}</span>
+              <div>
+                <b>{{ summary.failCount ? '存在需要处理的接头约束' : '接头与加密区约束全部满足' }}</b>
+                <div class="small-text">{{ summary.jointCount }} 个物理接头按连接区段聚类；同区段接头比例 ≤ {{ (project.maxJointRatio * 100).toFixed(0) }}%，坐标均避开梁端加密区与支座。</div>
+              </div>
+            </div>
+
+            <section v-for="b in plan.beams" :key="'tl' + b.id" class="card beam-timeline-card" style="margin:14px 16px 0">
+              <div class="card-header">
+                <h3 class="card-title" style="font-size:14px">{{ b.code }} {{ b.name }} · h={{ b.height }} · 加密区长 {{ plan.layouts[b.id].encLen }}mm</h3>
+                <span class="pill blue">{{ b.seismic }}级 / {{ b.concrete }}</span>
+              </div>
+              <div class="timeline">
+                <div
+                  v-for="(z, i) in plan.layouts[b.id].protectedRanges"
+                  :key="'z' + i"
+                  class="tl-zone"
+                  :class="{ support: z.reason.includes('支座') }"
+                  :style="{ left: pct(z.start, plan.layouts[b.id].total) + '%', width: pct(z.end - z.start, plan.layouts[b.id].total) + '%' }"
+                  :title="z.reason"
+                ></div>
+                <div
+                  v-for="g in timelineGroups(b.id)"
+                  :key="g.groupId"
+                  class="tl-marker"
+                  :style="{ left: pct(g.x, plan.layouts[b.id].total) + '%', background: segColor({ beamId: g.beamId, barId: g.barId }) }"
+                  :data-label="`Φ${g.d} ${fmtM(g.x, 1)}m ×${g.count}`"
+                  :title="`${b.code} Φ${g.d} 接头 x=${fmtM(g.x, 2)}m，同批 ${g.count} 根；连接区段 ${g.zoneLength}mm`"
+                ></div>
+              </div>
+              <div class="tl-axis-labels">
+                <span>0</span>
+                <span>梁总长 {{ fmtM(plan.layouts[b.id].total, 2) }}m（红纹=加密区/支座，橙线=接头）</span>
+                <span>{{ fmtM(plan.layouts[b.id].total, 2) }}m</span>
+              </div>
+              <div class="legend">
+                <span><i class="lz"></i>梁端加密区</span>
+                <span><i class="ls"></i>支座节点</span>
+                <span><i class="lm"></i>错开接头位置</span>
+              </div>
+            </section>
+
+            <div class="table-wrap" style="margin-top:14px">
+              <table class="data">
+                <thead>
+                  <tr><th>簇</th><th>梁</th><th>规格/部位</th><th>区段 x 范围</th><th>区段长度</th><th>接头比例</th><th>加密区</th><th>结论</th></tr>
+                </thead>
+                <tbody>
+                  <tr v-for="cl in connection.clusters" :key="cl.id">
+                    <td><b>{{ cl.id }}</b></td>
+                    <td>{{ cl.beamCode }}</td>
+                    <td>Φ{{ cl.d }} {{ roleLabel(cl.role) }}</td>
+                    <td class="mono">{{ fmtM(cl.xMin, 2) }}~{{ fmtM(cl.xMax, 2) }}m</td>
+                    <td class="mono">{{ cl.zoneLength }}mm</td>
+                    <td>
+                      <div class="ratio-cell">
+                        <div class="progress" :class="cl.ratio > project.maxJointRatio ? 'bad' : (cl.ratio >= project.maxJointRatio ? 'warn' : '')">
+                          <span :style="{ width: Math.min(100, cl.ratio * 100) + '%' }"></span>
+                        </div>
+                        <span class="mono">{{ cl.jointCount }}/{{ cl.totalLong }} · {{ (cl.ratio * 100).toFixed(0) }}%</span>
+                      </div>
+                    </td>
+                    <td><span class="pill" :class="cl.allAllowed ? 'green' : 'red'">{{ cl.allAllowed ? '已避开' : '落入' }}</span></td>
+                    <td><span class="pill" :class="cl.passRatio && cl.allAllowed ? 'green' : 'red'">{{ cl.passRatio && cl.allAllowed ? '合格' : '不合格' }}</span></td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            <div class="check-list">
+              <div v-for="(chk, i) in visibleChecks" :key="i" class="check-item" :class="chk.level">
+                <span class="check-icon">{{ chk.level === 'fail' ? '!' : '✓' }}</span>
+                <div>
+                  <div class="check-title">{{ chk.title }}</div>
+                  <div class="check-msg">{{ chk.message }}</div>
+                </div>
+              </div>
+            </div>
+            <div style="padding:0 16px 16px">
+              <button class="btn small" type="button" @click="exportSplice">导出接头合规 CSV</button>
+            </div>
+          </div>
+
+          <!-- 计算查表 -->
+          <div v-show="activeTab === 'rules'">
+            <div class="rule-grid">
+              <section class="card" style="box-shadow:none">
+                <div class="card-header"><h3 class="card-title">下料长度公式与系数</h3></div>
+                <div class="card-body">
+                  <div class="formula-box">
+                    下料长度 L = 图形外包直线段和<br>
+                    &nbsp;&nbsp;− <span class="hl">弯曲调整值 ΣΔ(角度,d)</span><br>
+                    &nbsp;&nbsp;+ <span class="hl">弯钩增加长度 ΣH(弯钩类型,d)</span><br>
+                    长筋：L &gt; 12000mm → 分段并设接头<br>
+                    laE = lab(d, 混凝土) × 抗震系数 × 直径修正
+                  </div>
+                  <table class="rule-table" style="margin-top:12px">
+                    <thead><tr><th>弯曲角</th><th>30°</th><th>45°</th><th>60°</th><th>90°</th><th>135°</th></tr></thead>
+                    <tbody><tr><td>弯曲调整值</td><td>0.30d</td><td>0.50d</td><td>0.85d</td><td>2.00d</td><td>2.50d</td></tr></tbody>
+                  </table>
+                  <table class="rule-table" style="margin-top:10px">
+                    <thead><tr><th>弯钩/弯折</th><th>180°半圆</th><th>90°锚固弯折</th><th>135°箍筋</th></tr></thead>
+                    <tbody><tr><td>本页采用增量</td><td>6.25d</td><td>15d 平直段</td><td>11.9d</td></tr></tbody>
+                  </table>
+                </div>
+              </section>
+
+              <section class="card" style="box-shadow:none">
+                <div class="card-header"><h3 class="card-title">抗震锚固 laE 查表（HRB400E 示例）</h3></div>
+                <div class="card-body">
+                  <div class="field-row">
+                    <div class="field">
+                      <label>抗震等级</label>
+                      <select class="input" v-model.number="tableSeismic">
+                        <option v-for="s in RebarData.SEISMIC_OPTIONS" :key="s.value" :value="s.value">{{ s.label }}</option>
+                      </select>
+                    </div>
+                    <div class="field">
+                      <label>混凝土强度</label>
+                      <select class="input" v-model="tableConcrete">
+                        <option v-for="c in RebarData.CONCRETE_OPTIONS" :key="c" :value="c">{{ c }}</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div class="table-wrap">
+                    <table class="rule-table">
+                      <thead><tr><th>直径</th><th>laE / mm</th><th>约合 d</th></tr></thead>
+                      <tbody>
+                        <tr v-for="d in RebarData.DIAMETERS" :key="d">
+                          <td>Φ{{ d }}</td>
+                          <td class="mono">{{ plan.anchorTable[tableConcrete][tableSeismic][d] }}</td>
+                          <td class="mono">{{ (plan.anchorTable[tableConcrete][tableSeismic][d] / d).toFixed(1) }}</td>
+                        </tr>
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </section>
+            </div>
+            <div class="note">说明：本页面为翻样辅助计算与方案演示，系数采用常用翻样取值；锚固表按 GB 50010 常用 lab 与抗震修正近似生成，未包含环氧树脂钢筋、施工扰动、并筋等修正。正式加工前请由翻样/技术负责人对照项目结构设计说明、16G101/22G101 图集及当地审查要求复核。</div>
+          </div>
+
+          <!-- 示例数据 -->
+          <div v-show="activeTab === 'data'">
+            <div class="json-toolbar">
+              <b>内置示例梁配筋 JSON</b>
+              <span class="muted small-text">可直接修改梁跨、截面、钢筋形状、直径、根数后应用；纯本地计算，不依赖后端。</span>
+              <span style="flex:1"></span>
+              <button class="btn small" type="button" @click="syncJson">同步当前参数</button>
+              <button class="btn small" type="button" @click="resetSample">恢复示例</button>
+              <button class="btn small primary" type="button" @click="applyJson">应用 JSON 并重算</button>
+              <span class="json-error" v-if="jsonError">{{ jsonError }}</span>
+            </div>
+            <textarea class="json-editor" v-model="jsonText" spellcheck="false" @input="jsonEdited = true"></textarea>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <div class="toast" :class="{ show: toast.show }">{{ toast.message }}</div>
+  </main>
+
+  <footer class="footer">
+    <p>双击 <code>index.html</code> 即可离线打开：Vue 3 运行库已放在本地 <code>vendor/vue.global.prod.js</code>，计算引擎位于 <code>js/</code>。同目录另生成单文件版 <code>梁钢筋翻样.html</code>。导出的 CSV 只在本机生成，不经过网络。</p>
+  </footer>
+</div>
+
+<script src="vendor/vue.global.prod.js"></script>
+<script src="js/rebar-data.js"></script>
+<script src="js/rebar-calc.js"></script>
+<script src="js/rebar-nest.js"></script>
+<script src="js/rebar-engine.js"></script>
+<script src="js/app.js"></script>
+</body>
+</html>
